@@ -1,0 +1,185 @@
+name: HexedAI Agent
+
+run-name: HexedAI ${{ inputs.job_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      agent:
+        description: "FCC agent id"
+        required: true
+        type: string
+      task:
+        description: "Coding task"
+        required: true
+        type: string
+      branch:
+        description: "Base branch"
+        required: true
+        type: string
+      job_id:
+        description: "HexedAI job id"
+        required: true
+        type: string
+      model:
+        description: "FCC model id or auto"
+        required: true
+        default: auto
+        type: string
+      output:
+        description: "changes, commit, or pull_request"
+        required: true
+        default: pull_request
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: hexedai-${{ github.repository }}-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      TASK: ${{ inputs.task }}
+      JOB_ID: ${{ inputs.job_id }}
+      BASE_BRANCH: ${{ inputs.branch }}
+      AGENT: ${{ inputs.agent }}
+      OUTPUT_MODE: ${{ inputs.output }}
+      MODEL: ${{ inputs.model }}
+      # Configure the provider key as an Actions secret. FCC reads provider
+      # credentials server-side on the runner; they are never workflow inputs.
+      NVIDIA_NIM_API_KEY: ${{ secrets.NVIDIA_NIM_API_KEY }}
+    steps:
+      - name: Checkout base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "HexedAI Agent"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Create isolated agent branch
+        run: |
+          git checkout -b "hexedai/${JOB_ID}"
+
+      - name: Install Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install Free Claude Code
+        run: |
+          uv tool install free-claude-code==6.19.65
+          echo "$(uv tool dir --bin)" >> "$GITHUB_PATH"
+          fcc-doctor || true
+
+      - name: Install Claude Code
+        run: |
+          npm install --global @anthropic-ai/claude-code
+          claude --version
+
+      - name: Resolve FCC model
+        run: |
+          if [ -z "$MODEL" ] || [ "$MODEL" = "auto" ]; then
+            echo "MODEL=nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b" >> "$GITHUB_ENV"
+          fi
+
+      - name: Mask provider secret
+        if: ${{ env.NVIDIA_NIM_API_KEY != '' }}
+        run: echo "::add-mask::$NVIDIA_NIM_API_KEY"
+
+      - name: Start FCC server
+        run: |
+          nohup fcc-server > "$RUNNER_TEMP/fcc-server.log" 2>&1 &
+          for i in {1..30}; do
+            if curl -fsS http://127.0.0.1:8082/admin/api/status >/dev/null 2>&1; then exit 0; fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/fcc-server.log" || true
+          exit 1
+
+      - name: Resolve FCC adapter
+        id: adapter
+        run: |
+          case "$AGENT" in
+            claude)
+              echo "launcher=fcc-claude" >> "$GITHUB_OUTPUT"
+              echo "verified=true" >> "$GITHUB_OUTPUT"
+              ;;
+            codex|pi|opencode|cline|hermes|aider)
+              echo "launcher=fcc-$AGENT" >> "$GITHUB_OUTPUT"
+              echo "verified=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unknown HexedAI agent: $AGENT"
+              exit 1
+              ;;
+          esac
+
+      - name: Run verified FCC adapter
+        if: steps.adapter.outputs.verified == 'true'
+        run: |
+          if [ -z "$NVIDIA_NIM_API_KEY" ]; then
+            echo "NVIDIA_NIM_API_KEY is not configured in repository Actions secrets."
+            exit 1
+          fi
+          "${{ steps.adapter.outputs.launcher }}" -p "$TASK" --dangerously-skip-permissions
+
+      - name: Stop for registered-but-unverified adapter
+        if: steps.adapter.outputs.verified != 'true'
+        run: |
+          echo "FCC adapter '$AGENT' is registered in HexedAI but its non-interactive task invocation has not been verified for FCC 6.19.65."
+          echo "No agent process was started. Verify the native CLI invocation before enabling this adapter."
+          exit 1
+
+      - name: Run repository tests when available
+        run: |
+          set -e
+          if [ -f package.json ]; then npm test --if-present; fi
+          if [ -f pyproject.toml ] && grep -q "pytest" pyproject.toml; then python -m pytest -q; fi
+          if [ -f Cargo.toml ]; then cargo test; fi
+
+      - name: Show changes
+        run: |
+          git status --short
+          git diff --stat
+
+      - name: Commit and push changes
+        id: commit
+        run: |
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No changes were produced."
+            exit 0
+          fi
+          git add -A
+          git commit -m "chore(hexedai): agent task ${JOB_ID}"
+          git push --set-upstream origin "hexedai/${JOB_ID}"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create pull request
+        if: steps.commit.outputs.changed == 'true' && inputs.output == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr create \
+            --base "$BASE_BRANCH" \
+            --head "hexedai/${JOB_ID}" \
+            --title "HexedAI: ${JOB_ID}" \
+            --body "Automated coding-agent changes created by HexedAI.\n\nJob: ${JOB_ID}"
+
+      - name: Finish
+        run: echo "HexedAI job ${JOB_ID} completed."
