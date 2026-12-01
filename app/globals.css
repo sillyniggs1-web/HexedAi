@@ -1,0 +1,28 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: dark; --b: 18px; }
+html, body { height: 100%; }
+body { @apply bg-bg text-[#eef0f6] font-sans overflow-hidden; padding-top: env(safe-area-inset-top, 0px); }
+:focus-visible { outline: 2px solid #7c8cff; outline-offset: 3px; border-radius: 12px; }
+button { -webkit-tap-highlight-color: transparent; }
+
+@layer components {
+  /* Liquid Glass material system — 4 levels */
+  .glass { @apply relative border border-white/10 rounded-g24; background: var(--bg-g, rgba(255,255,255,.07));
+    -webkit-backdrop-filter: blur(var(--bl, var(--b))) saturate(1.5); backdrop-filter: blur(var(--bl, var(--b))) saturate(1.5);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.22), inset 0 -1px 0 rgba(255,255,255,.03), 0 var(--e,10px) calc(var(--e,10px) * 3) rgba(0,0,0,.35);
+    transition: transform .25s cubic-bezier(.34,1.4,.5,1), background .25s, border-color .25s, box-shadow .25s; }
+  .glass::before { content: ""; @apply absolute inset-0 pointer-events-none; border-radius: inherit;
+    background: radial-gradient(120% 80% at var(--mx,20%) var(--my,0%), rgba(255,255,255,.1), transparent 55%); }
+  .glass-1 { --bg-g: rgba(255,255,255,.04); --bl: 10px; --e: 4px; }
+  .glass-2 { --bg-g: rgba(255,255,255,.07); }
+  .glass-3 { --bg-g: rgba(30,32,44,.62); --bl: 28px; --e: 18px; }
+  .glass-4 { --bg-g: rgba(44,46,64,.58); --bl: 36px; --e: 26px; @apply border-white/15; }
+  .glass-tap { @apply cursor-pointer hover:bg-white/10 active:scale-[.97]; touch-action: manipulation; }
+  .glass-sel { @apply border-ac/60; background: linear-gradient(160deg, rgba(124,140,255,.2), rgba(176,124,255,.08)), rgba(255,255,255,.07);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.3), 0 0 40px -8px rgba(124,140,255,.5), 0 10px 30px rgba(0,0,0,.35); }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition-duration: .01ms !important; } }
+@media (prefers-reduced-transparency: reduce) { .glass { --bl: 0px; background: #1a1c26 !important; } }
