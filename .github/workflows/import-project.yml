@@ -17,6 +17,7 @@ permissions:
 jobs:
   import:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,13 +31,29 @@ jobs:
           REQUESTED_ZIP: ${{ inputs.zip_name }}
         run: |
           set -euo pipefail
+
           if [[ -n "$REQUESTED_ZIP" ]]; then
             ZIP="project-upload/$REQUESTED_ZIP"
-            [[ -f "$ZIP" ]] || { echo "ZIP not found: $ZIP"; exit 1; }
+            [[ -f "$ZIP" ]] || {
+              echo "ZIP not found: $ZIP"
+              exit 1
+            }
           else
-            ZIP="$(find project-upload -maxdepth 1 -type f -iname '*.zip' -printf '%T@ %p\n' | sort -nr | head -n1 | cut -d' ' -f2-)"
-            [[ -n "$ZIP" ]] || { echo "No ZIP found in project-upload/"; exit 1; }
+            ZIP="$(find project-upload \
+              -maxdepth 1 \
+              -type f \
+              -iname '*.zip' \
+              -printf '%T@ %p\n' |
+              sort -nr |
+              head -n1 |
+              cut -d' ' -f2-)"
+
+            [[ -n "$ZIP" ]] || {
+              echo "No ZIP found in project-upload/"
+              exit 1
+            }
           fi
+
           echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
           echo "Using: $ZIP"
 
@@ -51,61 +68,200 @@ jobs:
           from pathlib import Path
 
           zip_path = Path(os.environ["ZIP"]).resolve()
-          temp = Path(".zip-import")
+          temp = Path(".zip-import").resolve()
           temp.mkdir(exist_ok=True)
+
+          # ---------------------------------------------------------
+          # SAFELY EXTRACT ZIP
+          # ---------------------------------------------------------
 
           with zipfile.ZipFile(zip_path) as zf:
               for info in zf.infolist():
                   name = info.filename.replace("\\", "/")
-                  target = (temp / name).resolve()
-                  if not str(target).startswith(str(temp.resolve()) + os.sep):
-                      raise RuntimeError(f"Unsafe ZIP entry: {info.filename}")
-                  if info.is_dir():
-                      target.mkdir(parents=True, exist_ok=True)
-                  else:
-                      target.parent.mkdir(parents=True, exist_ok=True)
-                      with zf.open(info) as src, target.open("wb") as dst:
-                          shutil.copyfileobj(src, dst)
 
-          entries = [p for p in temp.iterdir() if p.name != "__MACOSX"]
+                  target = (temp / name).resolve()
+
+                  # Prevent ZIP path traversal attacks.
+                  if not str(target).startswith(
+                      str(temp) + os.sep
+                  ):
+                      raise RuntimeError(
+                          f"Unsafe ZIP entry: {info.filename}"
+                      )
+
+                  if info.is_dir():
+                      target.mkdir(
+                          parents=True,
+                          exist_ok=True
+                      )
+                  else:
+                      target.parent.mkdir(
+                          parents=True,
+                          exist_ok=True
+                      )
+
+                      with zf.open(info) as src:
+                          with target.open("wb") as dst:
+                              shutil.copyfileobj(src, dst)
+
+          # ---------------------------------------------------------
+          # REMOVE MACOS ZIP FOLDER
+          # ---------------------------------------------------------
+
+          entries = [
+              p for p in temp.iterdir()
+              if p.name != "__MACOSX"
+          ]
+
+          # If ZIP contains one outer folder such as:
+          #
+          # hexedai/
+          #   app/
+          #   components/
+          #   package.json
+          #
+          # strip that outer folder.
+
           if len(entries) == 1 and entries[0].is_dir():
               source = entries[0]
-              print(f"Stripping outer folder: {source.name}/")
+              print(
+                  f"Stripping outer folder: {source.name}/"
+              )
           else:
               source = temp
-              print("No single outer folder detected; importing ZIP root.")
+              print(
+                  "No single outer folder detected; "
+                  "importing ZIP root."
+              )
 
-          # Never import Git metadata or the upload directory itself.
+          # ---------------------------------------------------------
+          # IMPORT FILES
+          # ---------------------------------------------------------
+
+          skipped = 0
+          imported = 0
+
           for root, dirs, files in os.walk(source):
-              dirs[:] = [d for d in dirs if d not in {".git", "project-upload"}]
+
+              root_path = Path(root)
+              relative_root = root_path.relative_to(source)
+
+              # Never enter these directories.
+              dirs[:] = [
+                  d for d in dirs
+                  if d not in {
+                      ".git",
+                      "project-upload",
+                      "node_modules",
+                      ".next"
+                  }
+              ]
+
+              # Never import GitHub workflow files.
+              #
+              # This is important because the GitHub App/token
+              # does not have the special workflow permission.
+              if (
+                  len(relative_root.parts) >= 2
+                  and relative_root.parts[0] == ".github"
+                  and relative_root.parts[1] == "workflows"
+              ):
+                  print(
+                      f"Skipping workflow directory: "
+                      f"{relative_root}"
+                  )
+                  dirs[:] = []
+                  skipped += len(files)
+                  continue
+
               for filename in files:
-                  src = Path(root) / filename
+
+                  src = root_path / filename
                   rel = src.relative_to(source)
-                  if rel.parts and rel.parts[0] in {".git", "project-upload"}:
+
+                  # -------------------------------------------------
+                  # SKIP PROTECTED / GENERATED FILES
+                  # -------------------------------------------------
+
+                  if rel.parts and rel.parts[0] in {
+                      ".git",
+                      "project-upload",
+                      "node_modules",
+                      ".next"
+                  }:
+                      print(f"Skipping: {rel}")
+                      skipped += 1
                       continue
+
+                  # Never import GitHub workflow files.
+                  if (
+                      len(rel.parts) >= 2
+                      and rel.parts[0] == ".github"
+                      and rel.parts[1] == "workflows"
+                  ):
+                      print(
+                          f"Skipping workflow: {rel}"
+                      )
+                      skipped += 1
+                      continue
+
+                  # TypeScript build cache should not be committed.
+                  if rel.name == "tsconfig.tsbuildinfo":
+                      print(
+                          f"Skipping build artifact: {rel}"
+                      )
+                      skipped += 1
+                      continue
+
+                  # -------------------------------------------------
+                  # COPY FILE
+                  # -------------------------------------------------
+
                   dst = Path(rel)
-                  dst.parent.mkdir(parents=True, exist_ok=True)
+
+                  dst.parent.mkdir(
+                      parents=True,
+                      exist_ok=True
+                  )
+
                   shutil.copy2(src, dst)
 
+                  print(f"Imported: {rel}")
+                  imported += 1
+
           shutil.rmtree(temp)
-          print("Project imported successfully.")
+
+          print("")
+          print("====================================")
+          print("Project import completed")
+          print(f"Imported files: {imported}")
+          print(f"Skipped files:  {skipped}")
+          print("====================================")
           PY
 
       - name: Remove uploaded ZIP
         env:
           ZIP: ${{ steps.zip.outputs.zip }}
-        run: rm -f "$ZIP"
+        run: |
+          rm -f "$ZIP"
 
       - name: Commit imported project
         shell: bash
         run: |
           set -euo pipefail
+
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
           git add -A
+
           if git diff --cached --quiet; then
             echo "No changes to commit."
             exit 0
           fi
-          git commit -m "chore: import project ZIP [skip ci]"
+
+          git commit \
+            -m "chore: import project ZIP [skip ci]"
+
           git push
